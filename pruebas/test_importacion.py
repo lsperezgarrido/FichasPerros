@@ -201,6 +201,25 @@ class ImportacionWhatsAppTests(unittest.TestCase):
         self.assertEqual(resultado.nuevas, 3)
         self.assertEqual(validar.call_count, 3)
 
+    def test_cancelacion_conserva_los_lotes_grabados(self):
+        # Con lotes de 2, al cancelar tras la tercera foto solo quedan
+        # grabadas las dos primeras; el archivo del lote sin grabar se borra.
+        cancelar = []
+        def progreso(resultado):
+            if resultado.nuevas >= 3:
+                cancelar.append(True)
+
+        with self.assertRaises(whatsapp_import.ImportacionCancelada) as ctx:
+            whatsapp_import.importar_zip_whatsapp(
+                ZIP1,
+                progreso=progreso,
+                cancelar=lambda: bool(cancelar),
+                tamano_lote=2,
+            )
+        self.assertEqual(len(ctx.exception.resultado.ids_nuevas), 2)
+        self.assertEqual(self._contar_fotos(), 2)
+        self.assertEqual(len(list(self.fotos_dir.iterdir())), 2)
+
     def test_limites_solo_cuentan_imagenes(self):
         def info(nombre, tamano):
             entrada = zipfile.ZipInfo(nombre)

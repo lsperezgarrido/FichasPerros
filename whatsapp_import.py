@@ -35,6 +35,18 @@ class ImportacionInvalida(ValueError):
     """El ZIP no es válido o contiene elementos potencialmente peligrosos."""
 
 
+class ImportacionCancelada(Exception):
+    """La importación se canceló a petición del usuario.
+
+    ``resultado`` conserva los contadores y los IDs ya confirmados en la
+    base de datos (los lotes ya grabados no se pierden al cancelar).
+    """
+
+    def __init__(self, resultado: "ResultadoImportacion"):
+        super().__init__("Importación cancelada.")
+        self.resultado = resultado
+
+
 @dataclass
 class ResultadoImportacion:
     """Resumen de una importación."""
@@ -47,11 +59,22 @@ class ResultadoImportacion:
     ids_nuevas: list[int] = field(default_factory=list)
 
 
-def importar_zip_whatsapp(origen: str | Path | BinaryIO) -> ResultadoImportacion:
+def importar_zip_whatsapp(
+    origen: str | Path | BinaryIO,
+    *,
+    progreso=None,
+    cancelar=None,
+    tamano_lote: int = 100,
+) -> ResultadoImportacion:
     """Importa las fotografías nuevas de un ZIP de WhatsApp.
 
     ``origen`` puede ser una ruta o un archivo binario abierto. Los archivos
     solo se leen del ZIP; nunca se extraen ni se ejecutan sus contenidos.
+
+    ``progreso`` (si se pasa) recibe el ``ResultadoImportacion`` en curso
+    tras cada fotografía. ``cancelar`` es un callable sin argumentos que,
+    si devuelve ``True``, detiene la importación con
+    ``ImportacionCancelada`` conservando lo ya grabado por lotes.
     """
     tamano = _tamano_origen(origen)
     if tamano is not None and tamano > MAX_BYTES_ZIP:
@@ -59,7 +82,12 @@ def importar_zip_whatsapp(origen: str | Path | BinaryIO) -> ResultadoImportacion
 
     try:
         with zipfile.ZipFile(origen) as archivo_zip:
-            return _importar_desde_zip(archivo_zip)
+            return _importar_desde_zip(
+                archivo_zip,
+                progreso=progreso,
+                cancelar=cancelar,
+                tamano_lote=tamano_lote,
+            )
     except zipfile.BadZipFile as exc:
         raise ImportacionInvalida("El archivo no es un ZIP válido.") from exc
 
@@ -77,14 +105,20 @@ def _tamano_origen(origen: str | Path | BinaryIO) -> int | None:
         return None
 
 
-def _importar_desde_zip(archivo_zip: zipfile.ZipFile) -> ResultadoImportacion:
+def _importar_desde_zip(
+    archivo_zip: zipfile.ZipFile,
+    *,
+    progreso=None,
+    cancelar=None,
+    tamano_lote: int = 100,
+) -> ResultadoImportacion:
     candidatas = _validar_estructura_zip(archivo_zip)
     resultado = ResultadoImportacion()
     fotos_dir = database.DATA_DIR / "fotos"
     fotos_dir.mkdir(parents=True, exist_ok=True)
 
     conexion = database.get_connection()
-    archivos_creados: list[Path] = []
+    archivos_pendientes: list[Path] = []
     try:
         filas = conexion.execute(
             "SELECT id, nombre_archivo, hash_sha256, tamano_origen, crc_origen "
@@ -100,25 +134,41 @@ def _importar_desde_zip(archivo_zip: zipfile.ZipFile) -> ResultadoImportacion:
         }
         hashes_vistos: set[str] = set()
         hashes_descartados: set[str] = set()
-        registros: list[tuple] = []
+        registros_pendientes: list[tuple] = []
         resultado.encontradas = len(candidatas)
 
-        for info in candidatas:
+        def vaciar_lote() -> None:
+            """Graba las fotos pendientes del lote actual y suelta sus archivos."""
+            if not registros_pendientes:
+                return
+            with conexion:
+                for registro in registros_pendientes:
+                    cursor = conexion.execute(
+                        "INSERT INTO fotos "
+                        "(nombre_archivo, ruta, hash_sha256, tamano_origen, crc_origen) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        registro,
+                    )
+                    resultado.ids_nuevas.append(cursor.lastrowid)
+            registros_pendientes.clear()
+            archivos_pendientes.clear()
+
+        def procesar(info: zipfile.ZipInfo) -> None:
             if info.file_size > MAX_BYTES_IMAGEN:
                 resultado.descartadas += 1
-                continue
+                return
             nombre_original = PurePosixPath(info.filename).name
             if (info.CRC, info.file_size, nombre_original) in conocidas:
                 resultado.duplicadas += 1
-                continue
+                return
             try:
                 datos = _leer_miembro(archivo_zip, info)
             except Exception:
                 resultado.errores += 1
-                continue
+                return
             if datos is None:
                 resultado.descartadas += 1
-                continue
+                return
 
             # El hash manda: una foto ya conocida se descarta como duplicada
             # sin gastar una decodificación Pillow en ella.
@@ -132,16 +182,16 @@ def _importar_desde_zip(archivo_zip: zipfile.ZipFile) -> ResultadoImportacion:
                     "crc_origen = COALESCE(crc_origen, ?) WHERE id = ?",
                     (len(datos), info.CRC, ids_por_hash.get(hash_sha256)),
                 )
-                continue
+                return
             if hash_sha256 in hashes_descartados:
                 resultado.descartadas += 1
-                continue
+                return
 
             formato = validar_imagen(datos)
             if formato is None:
                 resultado.descartadas += 1
                 hashes_descartados.add(hash_sha256)
-                continue
+                return
 
             try:
                 nombre_interno, ruta_fisica = guardar_imagen(
@@ -149,9 +199,9 @@ def _importar_desde_zip(archivo_zip: zipfile.ZipFile) -> ResultadoImportacion:
                 )
             except Exception:
                 resultado.errores += 1
-                continue
-            archivos_creados.append(ruta_fisica)
-            registros.append(
+                return
+            archivos_pendientes.append(ruta_fisica)
+            registros_pendientes.append(
                 (
                     nombre_original,
                     f"fotos/{nombre_interno}",
@@ -163,19 +213,20 @@ def _importar_desde_zip(archivo_zip: zipfile.ZipFile) -> ResultadoImportacion:
             hashes_vistos.add(hash_sha256)
             resultado.nuevas += 1
 
-        if registros:
-            with conexion:
-                for registro in registros:
-                    cursor = conexion.execute(
-                        "INSERT INTO fotos "
-                        "(nombre_archivo, ruta, hash_sha256, tamano_origen, crc_origen) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        registro,
-                    )
-                    resultado.ids_nuevas.append(cursor.lastrowid)
+        for info in candidatas:
+            if cancelar is not None and cancelar():
+                raise ImportacionCancelada(resultado)
+            procesar(info)
+            if len(registros_pendientes) >= tamano_lote:
+                vaciar_lote()
+            if progreso is not None:
+                progreso(resultado)
+        vaciar_lote()
         return resultado
     except Exception:
-        for ruta in archivos_creados:
+        # Solo se borran los archivos del lote sin grabar; los de lotes ya
+        # confirmados quedan en disco junto a sus filas.
+        for ruta in archivos_pendientes:
             ruta.unlink(missing_ok=True)
         raise
     finally:

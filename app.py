@@ -1,8 +1,10 @@
 """Aplicación Flask local de FichasPerros."""
 
 import io
+import shutil
 import tempfile
 from datetime import datetime
+from pathlib import Path
 
 from flask import (
     Flask,
@@ -20,12 +22,14 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 import database
 import ficha_service
 import hoja_service
+import import_jobs
 import pdf_generator
 import whatsapp_import
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = whatsapp_import.MAX_BYTES_ZIP
 database.init_db()
+import_jobs.limpiar_subidas_huerfanas()
 # Werkzeug usa archivos temporales al recibir el ZIP. En equipos con
 # %TEMP% no escribible se usa la carpeta de datos, que sí lo es.
 tempfile.tempdir = str(database.DATA_DIR)
@@ -64,13 +68,14 @@ def formatear_fecha_hora(valor):
         return str(valor)
 
 
-def _pagina(resultado=None, error=None, codigo=200, pdf=None):
+def _pagina(resultado=None, error=None, codigo=200, pdf=None, trabajo=None):
     return (
         render_template(
             "index.html",
             resultado=resultado,
             error=error,
             pdf=pdf,
+            trabajo=trabajo,
             fotos=database.listar_fotos(),
         ),
         codigo,
@@ -126,7 +131,11 @@ def _render_formulario_ficha(
 @app.get("/")
 def index():
     """Muestra la pantalla principal con la galería."""
-    return _pagina()
+    trabajo = None
+    job_id = request.args.get("trabajo")
+    if job_id:
+        trabajo = import_jobs.obtener(job_id)
+    return _pagina(trabajo=trabajo)
 
 
 @app.get("/fichas")
@@ -332,59 +341,60 @@ def eliminar_ficha(ficha_id: int):
 
 @app.post("/importar")
 def importar():
-    """Importa las fotografías de un ZIP subido por el usuario."""
+    """Guarda el ZIP subido y lanza su importación en segundo plano."""
     archivo = request.files.get("archivo_zip")
     if archivo is None or not archivo.filename:
         return _pagina(error="Selecciona un archivo ZIP.", codigo=400)
     if not archivo.filename.lower().endswith(".zip"):
         return _pagina(error="El archivo seleccionado debe ser un ZIP.", codigo=400)
 
+    activo = import_jobs.trabajo_activo()
+    if activo is not None:
+        # Un solo trabajo a la vez: se sigue mostrando el que ya va.
+        return redirect(url_for("index", trabajo=activo.id, _anchor="importar"))
+
+    job_id = import_jobs.nuevo_id()
+    directorio = database.DATA_DIR / "imports"
+    destino = directorio / f"{job_id}.zip"
     try:
-        resultado = whatsapp_import.importar_zip_whatsapp(archivo.stream)
-    except whatsapp_import.ImportacionInvalida as exc:
-        return _pagina(error=str(exc), codigo=400)
+        directorio.mkdir(parents=True, exist_ok=True)
+        with destino.open("xb") as salida:
+            shutil.copyfileobj(archivo.stream, salida, length=1024 * 1024)
     except Exception:
-        app.logger.exception("Error inesperado durante la importación")
+        destino.unlink(missing_ok=True)
+        app.logger.exception("No se pudo guardar el ZIP subido")
         return _pagina(
-            error="No se pudo completar la importación. Revisa el archivo e inténtalo de nuevo.",
+            error="No se pudo guardar el archivo subido. Inténtalo de nuevo.",
             codigo=500,
         )
 
-    pdf = None
-    if resultado.ids_nuevas:
-        try:
-            # Las fotos nuevas se agrupan en hojas de cuatro; cada hoja
-            # genera su propio PDF. Las fotos repetidas no se agrupan otra vez.
-            hojas = hoja_service.registrar_importacion(resultado.ids_nuevas)
-            documentos = []
-            for hoja_id in hojas:
-                nombre = hoja_service.generar_pdf_hoja(hoja_id)
-                if nombre:
-                    documentos.append(
-                        {
-                            "nombre": nombre,
-                            "url": url_for(
-                                "descargar_documento", nombre=nombre
-                            ),
-                        }
-                    )
-            pdf = {
-                "fichas": len(resultado.ids_nuevas),
-                "hojas": len(hojas),
-                "documentos": documentos,
-            }
-        except Exception:
-            app.logger.exception("Error al crear las hojas o el PDF tras importar")
-            return _pagina(
-                resultado=resultado,
-                error=(
-                    "Las fotografías se importaron, pero no se pudieron crear "
-                    "las hojas o el PDF. Puedes hacerlo desde cada hoja."
-                ),
-                codigo=500,
-            )
+    trabajo = import_jobs.TrabajoImportacion(
+        id=job_id,
+        ruta_zip=destino,
+        nombre_archivo=Path(archivo.filename).name,
+    )
+    import_jobs.lanzar(trabajo)
+    return redirect(url_for("index", trabajo=job_id, _anchor="importar"))
 
-    return _pagina(resultado=resultado, pdf=pdf)
+
+@app.get("/importar/<job_id>/estado")
+def estado_importacion(job_id: str):
+    """Devuelve el progreso del trabajo de importación indicado."""
+    trabajo = import_jobs.obtener(job_id)
+    if trabajo is None:
+        abort(404)
+    return jsonify(trabajo.snapshot())
+
+
+@app.post("/importar/<job_id>/cancelar")
+def cancelar_importacion(job_id: str):
+    """Solicita la cancelación del trabajo; conserva lo ya grabado."""
+    trabajo = import_jobs.obtener(job_id)
+    if trabajo is None:
+        abort(404)
+    if trabajo.estado in import_jobs.ESTADOS_ACTIVOS:
+        trabajo.solicitar_cancelacion()
+    return jsonify(trabajo.snapshot())
 
 
 @app.get("/fotos/<int:foto_id>/miniatura")

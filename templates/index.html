@@ -29,6 +29,84 @@
     <p class="formats">Formatos admitidos: JPG, JPEG, PNG y WEBP.</p>
 </section>
 
+{% if trabajo %}
+<section id="trabajo-importacion" class="import-section" data-trabajo-id="{{ trabajo.id }}"
+    data-estado="{{ trabajo.estado }}" aria-labelledby="trabajo-title">
+    <h2 id="trabajo-title">Importación: {{ trabajo.nombre_archivo }}</h2>
+    <p id="trabajo-fase" role="status">
+        {% if trabajo.estado == "completada" %}Importación completada.
+        {% elif trabajo.estado == "cancelada" %}Importación cancelada.
+        {% elif trabajo.estado == "error" %}La importación no se pudo completar.
+        {% else %}Importando fotografías…
+        {% endif %}
+    </p>
+    <div class="trabajo-barra" aria-hidden="true">
+        <div id="trabajo-barra-relleno" class="trabajo-barra-relleno"
+            style="width: {{ 100 if trabajo.estado == 'completada' else (trabajo.procesadas * 100 // trabajo.encontradas if trabajo.encontradas else 0) }}%"></div>
+    </div>
+    <dl class="metrics">
+        <div>
+            <dt>Encontradas</dt>
+            <dd id="trabajo-encontradas">{{ trabajo.encontradas }}</dd>
+        </div>
+        <div>
+            <dt>Procesadas</dt>
+            <dd id="trabajo-procesadas">{{ trabajo.procesadas }}</dd>
+        </div>
+        <div>
+            <dt>Nuevas</dt>
+            <dd id="trabajo-nuevas">{{ trabajo.nuevas }}</dd>
+        </div>
+        <div>
+            <dt>Duplicadas</dt>
+            <dd id="trabajo-duplicadas">{{ trabajo.duplicadas }}</dd>
+        </div>
+        <div>
+            <dt>Descartadas</dt>
+            <dd id="trabajo-descartadas">{{ trabajo.descartadas }}</dd>
+        </div>
+        <div>
+            <dt>Errores</dt>
+            <dd id="trabajo-errores">{{ trabajo.errores }}</dd>
+        </div>
+        <div>
+            <dt>PDF de hojas</dt>
+            <dd id="trabajo-hojas">{{ trabajo.hojas_generadas }} / {{ trabajo.hojas_total }}</dd>
+        </div>
+    </dl>
+    {% if trabajo.estado == "completada" and trabajo.hojas_total > 0 %}
+    <p>
+        PDF generado con {{ trabajo.nuevas }}
+        {{ 'perro nuevo' if trabajo.nuevas == 1 else 'perros nuevos' }} en
+        {{ trabajo.hojas_total }} {% if trabajo.hojas_total == 1 %}hoja{% else %}hojas{% endif %}.
+        {% if trabajo.documentos %}
+        {% for documento in trabajo.documentos[:20] %}
+        <a class="download-link" href="{{ url_for('descargar_documento', nombre=documento) }}"
+            target="_blank" rel="noopener">Ver PDF {{ loop.index }}</a>
+        {% endfor %}
+        {% if trabajo.documentos|length > 20 %}
+        …y {{ trabajo.documentos|length - 20 }} más en
+        <a class="download-link" href="{{ url_for('lista_fichas') }}">Fichas</a>.
+        {% endif %}
+        {% endif %}
+    </p>
+    {% elif trabajo.estado == "cancelada" %}
+    <p class="alert alert-error">
+        Importación cancelada. Las fotografías ya importadas se conservan
+        {% if trabajo.hojas_total > trabajo.hojas_generadas %}
+        y sus hojas quedan pendientes de generar el PDF en
+        <a class="download-link" href="{{ url_for('lista_fichas') }}">Fichas</a>.
+        {% else %}.{% endif %}
+    </p>
+    {% elif trabajo.estado == "error" %}
+    <p class="alert alert-error">{{ trabajo.error }}</p>
+    {% endif %}
+    {% if trabajo.estado in ["pendiente", "en curso"] %}
+    <button type="button" class="button-secondary" id="trabajo-cancelar">Cancelar importación</button>
+    {% endif %}
+</section>
+{% endif %}
+
 {% if error %}
 <div class="alert alert-error" role="alert">
     {{ error }}
@@ -146,4 +224,5 @@
 
 {% block scripts %}
 <script src="{{ url_for('static', filename='gallery.js') }}" defer></script>
+<script src="{{ url_for('static', filename='import_jobs.js') }}" defer></script>
 {% endblock %}

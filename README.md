@@ -200,7 +200,9 @@ incompleta también se genera, dejando los huecos en blanco.
 ### WhatsApp y PDF
 
 1. Seleccionar un ZIP de exportación de WhatsApp.
-2. Pulsar «Importar fotografías».
+2. Pulsar «Importar fotografías». La importación continúa en segundo plano y
+   la página muestra el progreso (fotos procesadas y PDF de hojas generados);
+   puede cancelarse sin perder lo ya importado.
 3. Consultar el resumen: encontradas, nuevas, duplicadas, descartadas y errores.
 4. Al terminar se crea una ficha por cada foto nueva, se agrupan en **hojas de
    cuatro perros** y se genera un PDF por hoja. Los enlaces «Ver PDF» abren los
@@ -345,6 +347,7 @@ FichasPerros/
 ├── LEEME_DISTRIBUCION.txt # Instrucciones para el voluntario
 ├── ficha_service.py       # Creación, edición y borrado de fichas
 ├── hoja_service.py        # Hojas de 4 perros, PDF y borrado
+├── import_jobs.py         # Importación en segundo plano con progreso
 ├── whatsapp_import.py     # Importación segura de ZIP
 ├── pdf_generator.py       # Generación de fichas A4 en PDF
 ├── requirements.txt
@@ -366,7 +369,8 @@ FichasPerros/
 ├── static/
 │   ├── style.css
 │   ├── gallery.js
-│   └── ficha_form.js
+│   ├── ficha_form.js
+│   └── import_jobs.js     # Progreso y cancelación de la importación
 ├── data/
 │   ├── fotos/             # Fotografías de la biblioteca
 │   └── fichas.db          # Base de datos (se crea al arrancar)

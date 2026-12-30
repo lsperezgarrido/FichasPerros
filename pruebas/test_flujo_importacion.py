@@ -5,8 +5,10 @@ from __future__ import annotations
 import io
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
@@ -43,7 +45,8 @@ class FlujoImportacionTests(unittest.TestCase):
         ) = self._originales
 
     def _importar(self, cliente):
-        return cliente.post(
+        """Lanza la importación en segundo plano y espera a que termine."""
+        respuesta = cliente.post(
             "/importar",
             data={
                 "archivo_zip": (
@@ -53,6 +56,21 @@ class FlujoImportacionTests(unittest.TestCase):
             },
             content_type="multipart/form-data",
         )
+        self.assertEqual(respuesta.status_code, 302)
+        job_id = parse_qs(urlparse(respuesta.headers["Location"]).query)["trabajo"][0]
+        estado = self._esperar_trabajo(cliente, job_id)
+        self.assertEqual(estado["estado"], "completada", estado)
+        return cliente.get(f"/?trabajo={job_id}")
+
+    def _esperar_trabajo(self, cliente, job_id):
+        for _ in range(200):
+            respuesta = cliente.get(f"/importar/{job_id}/estado")
+            self.assertEqual(respuesta.status_code, 200)
+            estado = respuesta.get_json()
+            if estado["estado"] in {"completada", "error", "cancelada"}:
+                return estado
+            time.sleep(0.05)
+        self.fail(f"La importación {job_id} no terminó a tiempo")
 
     def _pdfs(self):
         return list(database.DOCUMENTOS_DIR.glob("fichas_*.pdf"))

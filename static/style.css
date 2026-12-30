@@ -128,9 +128,26 @@ h2 {
 }
 
 .import-section,
-.resultado {
+.resultado,
+.trabajo-importacion {
     padding-top: 28px;
     border-top: 1px solid var(--line);
+}
+
+.trabajo-barra {
+    height: 12px;
+    margin: 14px 0 20px;
+    overflow: hidden;
+    background: var(--soft);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+}
+
+.trabajo-barra-relleno {
+    height: 100%;
+    width: 0;
+    background: var(--accent, #8a5a2b);
+    transition: width 0.4s ease;
 }
 
 .import-form {
