@@ -220,6 +220,46 @@ class ImportacionWhatsAppTests(unittest.TestCase):
         self.assertEqual(self._contar_fotos(), 2)
         self.assertEqual(len(list(self.fotos_dir.iterdir())), 2)
 
+    def test_analizar_manifiesto_clasifica_conocidas_y_nuevas(self):
+        self._importar(ZIP1)
+        # Fila antigua sin CRC: coincide por nombre y tamaño.
+        conexion = database.get_connection()
+        try:
+            with conexion:
+                conexion.execute(
+                    "INSERT INTO fotos (nombre_archivo, ruta, hash_sha256, tamano_origen) "
+                    "VALUES (?, ?, ?, ?)",
+                    ("antigua.jpg", "fotos/antigua.jpg", "hash-antigua", 555),
+                )
+        finally:
+            conexion.close()
+        with zipfile.ZipFile(ZIP1) as archivo:
+            info = archivo.getinfo(IMAGENES_ZIP1[0])
+        resultado = whatsapp_import.analizar_manifiesto(
+            [
+                {"nombre": info.filename, "tamano": info.file_size, "crc": info.CRC},
+                {"nombre": "antigua.jpg", "tamano": 555, "crc": 12345},
+                {"nombre": "nueva.jpg", "tamano": 123, "crc": 999},
+                {"nombre": "nueva.jpg", "tamano": 123, "crc": 999},
+            ]
+        )
+        self.assertEqual(resultado["total_entradas"], 4)
+        self.assertEqual(resultado["conocidas"], 3)
+        self.assertEqual(resultado["nuevas"], 1)
+        self.assertEqual(resultado["indices_nuevas"], [2])
+        self.assertEqual(resultado["bytes_nuevos"], 123)
+
+    def test_analizar_manifiesto_rechaza_entradas_invalidas(self):
+        for entradas in (
+            "no-es-una-lista",
+            [{"nombre": "x.jpg"}],
+            [{"nombre": "x.jpg", "tamano": -1, "crc": 0}],
+            [{"nombre": "x.jpg", "tamano": True, "crc": 0}],
+            [{"nombre": "x.jpg", "tamano": 1, "crc": 0x100000000}],
+        ):
+            with self.assertRaises(whatsapp_import.ImportacionInvalida):
+                whatsapp_import.analizar_manifiesto(entradas)
+
     def test_limites_solo_cuentan_imagenes(self):
         def info(nombre, tamano):
             entrada = zipfile.ZipInfo(nombre)

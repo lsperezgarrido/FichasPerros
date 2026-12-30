@@ -339,6 +339,36 @@ def eliminar_ficha(ficha_id: int):
     return redirect(url_for("lista_fichas", estado="eliminada"))
 
 
+def _lanzar_importacion(archivo):
+    """Guarda el ZIP junto a los datos y lanza su trabajo en segundo plano.
+
+    Devuelve ``(trabajo, creado)``; si ya hay un trabajo en curso devuelve
+    ese y ``creado`` es ``False`` (solo se procesa una importación a la vez).
+    """
+    activo = import_jobs.trabajo_activo()
+    if activo is not None:
+        return activo, False
+
+    job_id = import_jobs.nuevo_id()
+    directorio = database.DATA_DIR / "imports"
+    destino = directorio / f"{job_id}.zip"
+    directorio.mkdir(parents=True, exist_ok=True)
+    try:
+        with destino.open("xb") as salida:
+            shutil.copyfileobj(archivo.stream, salida, length=1024 * 1024)
+    except Exception:
+        destino.unlink(missing_ok=True)
+        raise
+
+    trabajo = import_jobs.TrabajoImportacion(
+        id=job_id,
+        ruta_zip=destino,
+        nombre_archivo=Path(archivo.filename).name,
+    )
+    import_jobs.lanzar(trabajo)
+    return trabajo, True
+
+
 @app.post("/importar")
 def importar():
     """Guarda el ZIP subido y lanza su importación en segundo plano."""
@@ -348,33 +378,48 @@ def importar():
     if not archivo.filename.lower().endswith(".zip"):
         return _pagina(error="El archivo seleccionado debe ser un ZIP.", codigo=400)
 
-    activo = import_jobs.trabajo_activo()
-    if activo is not None:
-        # Un solo trabajo a la vez: se sigue mostrando el que ya va.
-        return redirect(url_for("index", trabajo=activo.id, _anchor="importar"))
-
-    job_id = import_jobs.nuevo_id()
-    directorio = database.DATA_DIR / "imports"
-    destino = directorio / f"{job_id}.zip"
     try:
-        directorio.mkdir(parents=True, exist_ok=True)
-        with destino.open("xb") as salida:
-            shutil.copyfileobj(archivo.stream, salida, length=1024 * 1024)
+        trabajo, _creado = _lanzar_importacion(archivo)
     except Exception:
-        destino.unlink(missing_ok=True)
         app.logger.exception("No se pudo guardar el ZIP subido")
         return _pagina(
             error="No se pudo guardar el archivo subido. Inténtalo de nuevo.",
             codigo=500,
         )
+    return redirect(url_for("index", trabajo=trabajo.id, _anchor="importar"))
 
-    trabajo = import_jobs.TrabajoImportacion(
-        id=job_id,
-        ruta_zip=destino,
-        nombre_archivo=Path(archivo.filename).name,
-    )
-    import_jobs.lanzar(trabajo)
-    return redirect(url_for("index", trabajo=job_id, _anchor="importar"))
+
+@app.post("/importar/analizar")
+def analizar_importacion():
+    """Clasifica el manifiesto de un ZIP sin haberlo subido entero."""
+    datos = request.get_json(silent=True)
+    if not isinstance(datos, dict) or not isinstance(datos.get("entradas"), list):
+        return jsonify(error="El manifiesto no es válido."), 400
+    try:
+        resultado = whatsapp_import.analizar_manifiesto(datos["entradas"])
+    except whatsapp_import.ImportacionInvalida as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(resultado)
+
+
+@app.post("/importar/delta")
+def importar_delta():
+    """Lanza la importación del ZIP delta (solo las fotos nuevas)."""
+    archivo = request.files.get("archivo_zip")
+    if archivo is None or not archivo.filename:
+        return jsonify(error="Selecciona un archivo ZIP."), 400
+    if not archivo.filename.lower().endswith(".zip"):
+        return jsonify(error="El archivo seleccionado debe ser un ZIP."), 400
+
+    try:
+        trabajo, creado = _lanzar_importacion(archivo)
+    except Exception:
+        app.logger.exception("No se pudo guardar el ZIP delta subido")
+        return jsonify(error="No se pudo guardar el archivo subido."), 500
+    url = url_for("index", trabajo=trabajo.id, _anchor="importar")
+    if not creado:
+        return jsonify(error="Ya hay una importación en curso.", id=trabajo.id, url=url), 409
+    return jsonify(id=trabajo.id, url=url), 201
 
 
 @app.get("/importar/<job_id>/estado")

@@ -200,8 +200,11 @@ incompleta también se genera, dejando los huecos en blanco.
 ### WhatsApp y PDF
 
 1. Seleccionar un ZIP de exportación de WhatsApp.
-2. Pulsar «Importar fotografías». La importación continúa en segundo plano y
-   la página muestra el progreso (fotos procesadas y PDF de hojas generados);
+2. Pulsar «Importar fotografías». Primero se analiza el índice del ZIP sin
+   subirlo: la página muestra cuántas fotos ya están importadas y sube solo
+   las nuevas, en un ZIP delta (si el análisis no es posible, se sube la
+   exportación completa). La importación continúa en segundo plano y la
+   página muestra el progreso (fotos procesadas y PDF de hojas generados);
    puede cancelarse sin perder lo ya importado.
 3. Consultar el resumen: encontradas, nuevas, duplicadas, descartadas y errores.
 4. Al terminar se crea una ficha por cada foto nueva, se agrupan en **hojas de
@@ -370,7 +373,8 @@ FichasPerros/
 │   ├── style.css
 │   ├── gallery.js
 │   ├── ficha_form.js
-│   └── import_jobs.js     # Progreso y cancelación de la importación
+│   ├── import_jobs.js     # Progreso y cancelación de la importación
+│   └── delta_import.js    # Análisis del ZIP y subida solo de fotos nuevas
 ├── data/
 │   ├── fotos/             # Fotografías de la biblioteca
 │   └── fichas.db          # Base de datos (se crea al arrancar)

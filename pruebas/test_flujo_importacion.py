@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -18,6 +19,7 @@ import app  # noqa: E402
 import database  # noqa: E402
 
 ZIP = BASE_DIR / "pruebas" / "exportacion_whatsapp_01.zip"
+ZIP2 = BASE_DIR / "pruebas" / "exportacion_whatsapp_02.zip"
 
 
 class FlujoImportacionTests(unittest.TestCase):
@@ -94,6 +96,55 @@ class FlujoImportacionTests(unittest.TestCase):
         self.assertEqual(len(database.listar_hojas()), 2)
         self.assertEqual(len(self._pdfs()), 2)
         self.assertNotIn(b"PDF generado con", segunda.data)
+
+    def test_analizar_manifiesto_y_subir_delta(self):
+        with app.app.test_client() as cliente:
+            self._importar(cliente)  # ZIP1 completo, 7 fotos
+            self.assertEqual(len(database.listar_fotos()), 7)
+
+            with zipfile.ZipFile(ZIP2) as archivo:
+                infos = [
+                    info
+                    for info in archivo.infolist()
+                    if not info.is_dir()
+                    and Path(info.filename).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
+                ]
+                entradas = [
+                    {
+                        "nombre": Path(info.filename).name,
+                        "tamano": info.file_size,
+                        "crc": info.CRC,
+                    }
+                    for info in infos
+                ]
+                analisis = cliente.post("/importar/analizar", json={"entradas": entradas})
+                self.assertEqual(analisis.status_code, 200)
+                datos = analisis.get_json()
+                self.assertEqual(datos["conocidas"], 5)
+                self.assertEqual(datos["nuevas"], 3)
+
+                buffer = io.BytesIO()
+                with zipfile.ZipFile(buffer, "w") as delta:
+                    for indice in datos["indices_nuevas"]:
+                        info = infos[indice]
+                        delta.writestr(info.filename, archivo.read(info.filename))
+                buffer.seek(0)
+
+            self.assertEqual(
+                cliente.post("/importar/analizar", json={"entradas": "x"}).status_code,
+                400,
+            )
+
+            respuesta = cliente.post(
+                "/importar/delta",
+                data={"archivo_zip": (buffer, "delta.zip")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(respuesta.status_code, 201)
+            estado = self._esperar_trabajo(cliente, respuesta.get_json()["id"])
+            self.assertEqual(estado["estado"], "completada")
+            self.assertEqual(estado["nuevas"], 3)
+            self.assertEqual(len(database.listar_fotos()), 10)
 
 
 if __name__ == "__main__":

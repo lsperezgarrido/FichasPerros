@@ -27,6 +27,7 @@
         <button type="submit">Importar fotografías</button>
     </form>
     <p class="formats">Formatos admitidos: JPG, JPEG, PNG y WEBP.</p>
+    <p id="delta-estado" role="status"></p>
 </section>
 
 {% if trabajo %}
@@ -225,4 +226,5 @@
 {% block scripts %}
 <script src="{{ url_for('static', filename='gallery.js') }}" defer></script>
 <script src="{{ url_for('static', filename='import_jobs.js') }}" defer></script>
+<script src="{{ url_for('static', filename='delta_import.js') }}" defer></script>
 {% endblock %}

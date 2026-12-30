@@ -59,6 +59,91 @@ class ResultadoImportacion:
     ids_nuevas: list[int] = field(default_factory=list)
 
 
+def analizar_manifiesto(entradas) -> dict:
+    """Clasifica las entradas de un ZIP ya conocidas frente a nuevas.
+
+    El navegador puede leer el índice central del ZIP sin subirlo y enviar
+    solo este manifiesto (nombre, tamaño y CRC por foto). Se considera
+    conocida una foto cuando coinciden tamaño y CRC con una ya importada,
+    o nombre y tamaño con una fila antigua aún sin CRC. La
+    igualdad definitiva por hash SHA-256 la sigue haciendo el servidor al
+    importar el delta.
+
+    Devuelve los índices (en el orden de ``entradas``) que hay que subir.
+    """
+    if not isinstance(entradas, list):
+        raise ImportacionInvalida("El manifiesto no es válido.")
+    if len(entradas) > MAX_ENTRADAS_TOTALES_ZIP:
+        raise ImportacionInvalida("El ZIP contiene demasiados archivos.")
+
+    conexion = database.get_connection()
+    try:
+        filas = conexion.execute(
+            "SELECT nombre_archivo, tamano_origen, crc_origen FROM fotos"
+        ).fetchall()
+    finally:
+        conexion.close()
+    # Coincidir en CRC y tamaño identifica el contenido aunque el archivo
+    # venga con otro nombre en una exportación posterior.
+    conocidas_exactas = {
+        (fila["tamano_origen"], fila["crc_origen"])
+        for fila in filas
+        if fila["crc_origen"] is not None and fila["tamano_origen"] is not None
+    }
+    conocidas_probables = {
+        (fila["nombre_archivo"], fila["tamano_origen"])
+        for fila in filas
+        if fila["crc_origen"] is None and fila["tamano_origen"] is not None
+    }
+
+    indices_nuevas: list[int] = []
+    vistas_nuevas: set[tuple] = set()
+    conocidas = 0
+    bytes_nuevos = 0
+    bytes_imagenes = 0
+    for indice, entrada in enumerate(entradas):
+        if not isinstance(entrada, dict):
+            raise ImportacionInvalida("El manifiesto no es válido.")
+        nombre = entrada.get("nombre")
+        tamano = entrada.get("tamano")
+        crc = entrada.get("crc")
+        if (
+            not isinstance(nombre, str)
+            or not nombre
+            or not isinstance(tamano, int)
+            or isinstance(tamano, bool)
+            or tamano < 0
+            or not isinstance(crc, int)
+            or isinstance(crc, bool)
+            or not 0 <= crc <= 0xFFFFFFFF
+        ):
+            raise ImportacionInvalida("El manifiesto no es válido.")
+        nombre_base = PurePosixPath(nombre.replace("\\", "/")).name
+        if not nombre_base:
+            raise ImportacionInvalida("El manifiesto no es válido.")
+        clave = (tamano, crc)
+        bytes_imagenes += tamano
+        if clave in conocidas_exactas or (nombre_base, tamano) in conocidas_probables:
+            conocidas += 1
+            continue
+        if clave in vistas_nuevas:
+            # Repetida dentro del mismo ZIP: con subir la primera basta.
+            conocidas += 1
+            continue
+        vistas_nuevas.add(clave)
+        indices_nuevas.append(indice)
+        bytes_nuevos += tamano
+
+    return {
+        "total_entradas": len(entradas),
+        "conocidas": conocidas,
+        "nuevas": len(indices_nuevas),
+        "bytes_imagenes": bytes_imagenes,
+        "bytes_nuevos": bytes_nuevos,
+        "indices_nuevas": indices_nuevas,
+    }
+
+
 def importar_zip_whatsapp(
     origen: str | Path | BinaryIO,
     *,
@@ -125,10 +210,10 @@ def _importar_desde_zip(
             "FROM fotos"
         ).fetchall()
         ids_por_hash = {fila["hash_sha256"]: fila["id"] for fila in filas}
-        # Foto ya importada reconocible sin leerla: nombre, tamaño y CRC del
-        # índice del ZIP coinciden con los del archivo fuente guardado.
+        # Foto ya importada reconocible sin leerla: tamaño y CRC del índice
+        # del ZIP coinciden con los del archivo fuente guardado.
         conocidas = {
-            (fila["crc_origen"], fila["tamano_origen"], fila["nombre_archivo"])
+            (fila["crc_origen"], fila["tamano_origen"])
             for fila in filas
             if fila["crc_origen"] is not None and fila["tamano_origen"] is not None
         }
@@ -158,7 +243,7 @@ def _importar_desde_zip(
                 resultado.descartadas += 1
                 return
             nombre_original = PurePosixPath(info.filename).name
-            if (info.CRC, info.file_size, nombre_original) in conocidas:
+            if (info.CRC, info.file_size) in conocidas:
                 resultado.duplicadas += 1
                 return
             try:
