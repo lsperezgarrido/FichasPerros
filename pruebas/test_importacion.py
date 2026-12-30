@@ -7,6 +7,7 @@ import io
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 from pathlib import Path
 
@@ -149,13 +150,18 @@ class ImportacionWhatsAppTests(unittest.TestCase):
         for fila in filas:
             ruta = database.DATA_DIR / fila["ruta"]
             self.assertTrue(ruta.is_file(), ruta)
-            self.assertEqual(
-                hashlib.sha256(ruta.read_bytes()).hexdigest(), fila["hash_sha256"]
-            )
+            # Lo guardado es la copia JPEG reducida; el hash de la fila es
+            # el del archivo fuente (comprobado abajo contra los ZIP).
+            self.assertEqual(ruta.suffix, ".jpg")
             with Image.open(ruta) as imagen:
                 imagen.load()
+                self.assertEqual(imagen.format, "JPEG")
                 self.assertGreater(imagen.width, 0)
                 self.assertGreater(imagen.height, 0)
+                self.assertLessEqual(
+                    max(imagen.width, imagen.height),
+                    whatsapp_import.MAX_LADO_COPIA,
+                )
 
         hashes_origen = set()
         for archivo_zip in (ZIP1, ZIP2):
@@ -166,6 +172,58 @@ class ImportacionWhatsAppTests(unittest.TestCase):
                             hashlib.sha256(archivo.read(nombre)).hexdigest()
                         )
         self.assertEqual({fila["hash_sha256"] for fila in filas}, hashes_origen)
+
+    def test_copia_reducida_limita_el_lado_mayor(self):
+        buffer = io.BytesIO()
+        Image.new("RGB", (2000, 1000), "red").save(buffer, "JPEG")
+        datos = buffer.getvalue()
+        archivo_zip = Path(self.temporal.name) / "grande.jpg.zip"
+        with zipfile.ZipFile(archivo_zip, "w") as archivo:
+            archivo.writestr("grande.jpg", datos)
+
+        resultado = self._importar(archivo_zip)
+        self.assertEqual(resultado.nuevas, 1)
+        fila = self._filas()[0]
+        self.assertEqual(fila["hash_sha256"], hashlib.sha256(datos).hexdigest())
+        with Image.open(database.DATA_DIR / fila["ruta"]) as imagen:
+            self.assertEqual(imagen.format, "JPEG")
+            self.assertEqual(imagen.size, (1600, 800))
+
+    def test_duplicada_no_pasa_por_validacion(self):
+        # ZIP2 trae 5 fotos ya importadas con otro nombre: se reconocen por
+        # hash sin decodificarlas; solo se validan las 3 nuevas.
+        self._importar(ZIP1)
+        with unittest.mock.patch.object(
+            whatsapp_import, "validar_imagen", wraps=whatsapp_import.validar_imagen
+        ) as validar:
+            resultado = self._importar(ZIP2)
+        self.assertEqual(resultado.duplicadas, 5)
+        self.assertEqual(resultado.nuevas, 3)
+        self.assertEqual(validar.call_count, 3)
+
+    def test_limites_solo_cuentan_imagenes(self):
+        def info(nombre, tamano):
+            entrada = zipfile.ZipInfo(nombre)
+            entrada.file_size = tamano
+            return entrada
+
+        class ArchivoStub:
+            def __init__(self, infos):
+                self._infos = infos
+
+            def infolist(self):
+                return self._infos
+
+        # Mucho vídeo/audio no cuenta para los límites de imágenes.
+        infos = [info("video.mp4", 3_000_000_000)]
+        infos += [info(f"audio{i}.opus", 100_000) for i in range(20000)]
+        infos.append(info("foto.jpg", 1000))
+        candidatas = whatsapp_import._validar_estructura_zip(ArchivoStub(infos))
+        self.assertEqual(len(candidatas), 1)
+
+        demasiadas = [info(f"foto{i}.jpg", 1000) for i in range(10001)]
+        with self.assertRaises(whatsapp_import.ImportacionInvalida):
+            whatsapp_import._validar_estructura_zip(ArchivoStub(demasiadas))
 
     def test_los_zip_originales_no_se_modifican(self):
         self._importar(ZIP1)

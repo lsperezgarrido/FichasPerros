@@ -3,6 +3,7 @@
 import os
 import sqlite3
 import sys
+import zlib
 from datetime import datetime
 from pathlib import Path
 
@@ -59,6 +60,8 @@ CREATE TABLE IF NOT EXISTS fotos (
     nombre_archivo TEXT NOT NULL,
     ruta TEXT NOT NULL,
     hash_sha256 TEXT NOT NULL UNIQUE,
+    tamano_origen INTEGER,
+    crc_origen INTEGER,
     fecha_importacion TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
@@ -153,11 +156,52 @@ def _migrar_hojas(connection):
             )
 
 
+def _migrar_columnas_origen(connection):
+    """Añade a ``fotos`` las columnas de identificación del archivo fuente."""
+    columnas = {
+        fila[1] for fila in connection.execute("PRAGMA table_info(fotos)")
+    }
+    if "tamano_origen" not in columnas:
+        connection.execute("ALTER TABLE fotos ADD COLUMN tamano_origen INTEGER")
+    if "crc_origen" not in columnas:
+        connection.execute("ALTER TABLE fotos ADD COLUMN crc_origen INTEGER")
+
+
+def _rellenar_datos_origen(connection):
+    """Calcula tamaño y CRC de las fotos anteriores a estas columnas.
+
+    Las fotos importadas antes de guardar copias reducidas se conservan
+    tal cual en disco, así que su CRC actual es el CRC del ZIP de origen.
+    Se hace una sola vez por fila: las nuevas importaciones ya traen ambos
+    datos desde el índice del ZIP.
+    """
+    filas = connection.execute(
+        "SELECT id, ruta FROM fotos "
+        "WHERE crc_origen IS NULL OR tamano_origen IS NULL"
+    ).fetchall()
+    if not filas:
+        return
+    directorio_fotos = (DATA_DIR / "fotos").resolve()
+    for fila in filas:
+        ruta = (DATA_DIR / fila["ruta"]).resolve()
+        if not ruta.is_relative_to(directorio_fotos) or not ruta.is_file():
+            continue
+        crc = 0
+        with ruta.open("rb") as archivo:
+            while trozo := archivo.read(1024 * 1024):
+                crc = zlib.crc32(trozo, crc)
+        connection.execute(
+            "UPDATE fotos SET tamano_origen = ?, crc_origen = ? WHERE id = ?",
+            (ruta.stat().st_size, crc & 0xFFFFFFFF, fila["id"]),
+        )
+
+
 def init_db():
     """Crea la base de datos y las tablas si no existen."""
     connection = get_connection()
     try:
         connection.executescript(SCHEMA)
+        _migrar_columnas_origen(connection)
         if connection.execute(
             "SELECT 1 FROM metadata WHERE clave = 'hojas_v1'"
         ).fetchone() is None:
@@ -166,6 +210,7 @@ def init_db():
             connection.execute(
                 "INSERT INTO metadata (clave, valor) VALUES ('hojas_v1', '1')"
             )
+        _rellenar_datos_origen(connection)
         connection.commit()
     finally:
         connection.close()

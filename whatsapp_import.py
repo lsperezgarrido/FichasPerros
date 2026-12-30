@@ -11,19 +11,24 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 import database
 
 EXTENSIONES_IMAGEN = {".jpg", ".jpeg", ".png", ".webp"}
 FORMATOS_IMAGEN = {"JPEG", "PNG", "WEBP"}
-EXTENSION_POR_FORMATO = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}
 
 MAX_BYTES_ZIP = 1 * 1024 * 1024 * 1024
 MAX_BYTES_ZIP_DESCOMPRIMIDO = 2560 * 1024 * 1024
 MAX_ENTRADAS_ZIP = 10000
+MAX_ENTRADAS_TOTALES_ZIP = 100000
 MAX_BYTES_IMAGEN = 20 * 1024 * 1024
 MAX_PIXELES_IMAGEN = 50_000_000
+# Copia que se guarda de cada foto: JPEG con el lado mayor limitado a este
+# tamaño (de sobra para la foto de la ficha en A4). El hash SHA-256 y el
+# CRC/tamaño conservados en BD son los del archivo fuente, no de la copia.
+MAX_LADO_COPIA = 1600
+CALIDAD_COPIA_JPEG = 85
 
 
 class ImportacionInvalida(ValueError):
@@ -73,7 +78,7 @@ def _tamano_origen(origen: str | Path | BinaryIO) -> int | None:
 
 
 def _importar_desde_zip(archivo_zip: zipfile.ZipFile) -> ResultadoImportacion:
-    _validar_estructura_zip(archivo_zip)
+    candidatas = _validar_estructura_zip(archivo_zip)
     resultado = ResultadoImportacion()
     fotos_dir = database.DATA_DIR / "fotos"
     fotos_dir.mkdir(parents=True, exist_ok=True)
@@ -81,23 +86,30 @@ def _importar_desde_zip(archivo_zip: zipfile.ZipFile) -> ResultadoImportacion:
     conexion = database.get_connection()
     archivos_creados: list[Path] = []
     try:
-        hashes_existentes = {
-            fila["hash_sha256"]
-            for fila in conexion.execute("SELECT hash_sha256 FROM fotos")
+        filas = conexion.execute(
+            "SELECT id, nombre_archivo, hash_sha256, tamano_origen, crc_origen "
+            "FROM fotos"
+        ).fetchall()
+        ids_por_hash = {fila["hash_sha256"]: fila["id"] for fila in filas}
+        # Foto ya importada reconocible sin leerla: nombre, tamaño y CRC del
+        # índice del ZIP coinciden con los del archivo fuente guardado.
+        conocidas = {
+            (fila["crc_origen"], fila["tamano_origen"], fila["nombre_archivo"])
+            for fila in filas
+            if fila["crc_origen"] is not None and fila["tamano_origen"] is not None
         }
         hashes_vistos: set[str] = set()
-        registros: list[tuple[str, str, str]] = []
-        candidatas = [
-            info
-            for info in archivo_zip.infolist()
-            if not info.is_dir()
-            and PurePosixPath(info.filename).suffix.lower() in EXTENSIONES_IMAGEN
-        ]
+        hashes_descartados: set[str] = set()
+        registros: list[tuple] = []
         resultado.encontradas = len(candidatas)
 
         for info in candidatas:
             if info.file_size > MAX_BYTES_IMAGEN:
                 resultado.descartadas += 1
+                continue
+            nombre_original = PurePosixPath(info.filename).name
+            if (info.CRC, info.file_size, nombre_original) in conocidas:
+                resultado.duplicadas += 1
                 continue
             try:
                 datos = _leer_miembro(archivo_zip, info)
@@ -108,21 +120,45 @@ def _importar_desde_zip(archivo_zip: zipfile.ZipFile) -> ResultadoImportacion:
                 resultado.descartadas += 1
                 continue
 
-            formato = validar_imagen(datos)
-            if formato is None:
+            # El hash manda: una foto ya conocida se descarta como duplicada
+            # sin gastar una decodificación Pillow en ella.
+            hash_sha256 = hashlib.sha256(datos).hexdigest()
+            if hash_sha256 in ids_por_hash or hash_sha256 in hashes_vistos:
+                resultado.duplicadas += 1
+                # Se aprenden tamaño/CRC de esta entrada para filas antiguas
+                # que aún no los tuvieran.
+                conexion.execute(
+                    "UPDATE fotos SET tamano_origen = COALESCE(tamano_origen, ?), "
+                    "crc_origen = COALESCE(crc_origen, ?) WHERE id = ?",
+                    (len(datos), info.CRC, ids_por_hash.get(hash_sha256)),
+                )
+                continue
+            if hash_sha256 in hashes_descartados:
                 resultado.descartadas += 1
                 continue
 
-            hash_sha256 = hashlib.sha256(datos).hexdigest()
-            if hash_sha256 in hashes_existentes or hash_sha256 in hashes_vistos:
-                resultado.duplicadas += 1
+            formato = validar_imagen(datos)
+            if formato is None:
+                resultado.descartadas += 1
+                hashes_descartados.add(hash_sha256)
                 continue
 
-            nombre_interno, ruta_fisica = guardar_imagen(datos, formato, fotos_dir)
+            try:
+                nombre_interno, ruta_fisica = guardar_imagen(
+                    datos, formato, fotos_dir
+                )
+            except Exception:
+                resultado.errores += 1
+                continue
             archivos_creados.append(ruta_fisica)
-            nombre_original = PurePosixPath(info.filename).name
             registros.append(
-                (nombre_original, f"fotos/{nombre_interno}", hash_sha256)
+                (
+                    nombre_original,
+                    f"fotos/{nombre_interno}",
+                    hash_sha256,
+                    len(datos),
+                    info.CRC,
+                )
             )
             hashes_vistos.add(hash_sha256)
             resultado.nuevas += 1
@@ -131,8 +167,9 @@ def _importar_desde_zip(archivo_zip: zipfile.ZipFile) -> ResultadoImportacion:
             with conexion:
                 for registro in registros:
                     cursor = conexion.execute(
-                        "INSERT INTO fotos (nombre_archivo, ruta, hash_sha256) "
-                        "VALUES (?, ?, ?)",
+                        "INSERT INTO fotos "
+                        "(nombre_archivo, ruta, hash_sha256, tamano_origen, crc_origen) "
+                        "VALUES (?, ?, ?, ?, ?)",
                         registro,
                     )
                     resultado.ids_nuevas.append(cursor.lastrowid)
@@ -145,11 +182,19 @@ def _importar_desde_zip(archivo_zip: zipfile.ZipFile) -> ResultadoImportacion:
         conexion.close()
 
 
-def _validar_estructura_zip(archivo_zip: zipfile.ZipFile) -> None:
+def _validar_estructura_zip(archivo_zip: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+    """Valida el ZIP y devuelve sus entradas de imagen candidatas.
+
+    Los límites de entradas y de tamaño descomprimido se aplican solo a las
+    imágenes: los vídeos, audios y demás archivos de la exportación se
+    ignoran, pero sus nombres sí se comprueban y hay un tope absoluto de
+    entradas totales como guardarraíl del índice.
+    """
     infos = archivo_zip.infolist()
-    if len(infos) > MAX_ENTRADAS_ZIP:
+    if len(infos) > MAX_ENTRADAS_TOTALES_ZIP:
         raise ImportacionInvalida("El ZIP contiene demasiados archivos.")
 
+    candidatas: list[zipfile.ZipInfo] = []
     total_descomprimido = 0
     for info in infos:
         if not _nombre_seguro(info.filename):
@@ -158,11 +203,17 @@ def _validar_estructura_zip(archivo_zip: zipfile.ZipFile) -> None:
             )
         if info.is_dir():
             continue
+        if PurePosixPath(info.filename).suffix.lower() not in EXTENSIONES_IMAGEN:
+            continue
+        candidatas.append(info)
+        if len(candidatas) > MAX_ENTRADAS_ZIP:
+            raise ImportacionInvalida("El ZIP contiene demasiados archivos.")
         total_descomprimido += info.file_size
         if total_descomprimido > MAX_BYTES_ZIP_DESCOMPRIMIDO:
             raise ImportacionInvalida(
                 "El contenido descomprimido del ZIP es demasiado grande."
             )
+    return candidatas
 
 
 def _nombre_seguro(nombre: str) -> bool:
@@ -195,13 +246,6 @@ def validar_imagen(datos: bytes) -> str | None:
                 return None
             if imagen.width * imagen.height > MAX_PIXELES_IMAGEN:
                 return None
-            imagen.verify()
-
-        with Image.open(io.BytesIO(datos)) as imagen:
-            if imagen.format not in FORMATOS_IMAGEN:
-                return None
-            if imagen.width * imagen.height > MAX_PIXELES_IMAGEN:
-                return None
             imagen.load()
             return imagen.format
     except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
@@ -209,21 +253,38 @@ def validar_imagen(datos: bytes) -> str | None:
 
 
 def guardar_imagen(datos: bytes, formato: str, fotos_dir: Path) -> tuple[str, Path]:
-    """Guarda los bytes originales con un nombre interno único."""
-    extension = EXTENSION_POR_FORMATO[formato]
+    """Guarda una copia JPEG reducida de la imagen, con nombre interno único.
+
+    La copia lleva la orientación EXIF aplicada, el lado mayor limitado a
+    ``MAX_LADO_COPIA`` y fondo blanco si la fuente tenía transparencia. Es
+    la única copia que se conserva: el hash, tamaño y CRC del archivo
+    fuente se guardan en la base de datos para seguir deduplicando.
+    """
     while True:
-        nombre = f"{uuid.uuid4().hex}{extension}"
+        nombre = f"{uuid.uuid4().hex}.jpg"
         ruta = fotos_dir / nombre
         try:
-            archivo = ruta.open("xb")
+            with ruta.open("xb") as archivo, Image.open(io.BytesIO(datos)) as imagen:
+                imagen = ImageOps.exif_transpose(imagen)
+                imagen.thumbnail(
+                    (MAX_LADO_COPIA, MAX_LADO_COPIA), Image.Resampling.LANCZOS
+                )
+                if imagen.mode in {"RGBA", "LA"} or (
+                    imagen.mode == "P" and "transparency" in imagen.info
+                ):
+                    imagen = imagen.convert("RGBA")
+                    fondo = Image.new("RGB", imagen.size, "white")
+                    fondo.paste(imagen, mask=imagen.getchannel("A"))
+                    imagen = fondo
+                elif imagen.mode != "RGB":
+                    imagen = imagen.convert("RGB")
+                imagen.save(
+                    archivo, "JPEG", quality=CALIDAD_COPIA_JPEG, optimize=True
+                )
         except FileExistsError:
             continue
+        except Exception:
+            ruta.unlink(missing_ok=True)
+            raise
         break
-
-    try:
-        with archivo:
-            archivo.write(datos)
-    except Exception:
-        ruta.unlink(missing_ok=True)
-        raise
     return nombre, ruta

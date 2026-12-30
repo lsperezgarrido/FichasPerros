@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
+import zlib
 from datetime import date
 from pathlib import Path
 
@@ -282,12 +283,15 @@ def _obtener_o_crear_foto(
     )
     archivos_creados.append(ruta)
     cursor = conexion.execute(
-        "INSERT INTO fotos (nombre_archivo, ruta, hash_sha256) "
-        "VALUES (?, ?, ?)",
+        "INSERT INTO fotos "
+        "(nombre_archivo, ruta, hash_sha256, tamano_origen, crc_origen) "
+        "VALUES (?, ?, ?, ?, ?)",
         (
             foto["nombre_original"],
             f"fotos/{nombre_interno}",
             foto["hash_sha256"],
+            len(foto["datos"]),
+            zlib.crc32(foto["datos"]) & 0xFFFFFFFF,
         ),
     )
     return cursor.lastrowid

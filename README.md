@@ -211,10 +211,12 @@ incompleta también se genera, dejando los huecos en blanco.
    documentos a partir de una selección manual.
 
 Las imágenes se guardan con nombres internos únicos en la carpeta `fotos` de la
-ubicación de datos indicada más abajo (`data/fotos` en desarrollo). En SQLite
-se conserva el nombre original del archivo y la ruta interna. Los archivos
-originales no se modifican y las imágenes repetidas se detectan por hash,
-aunque tengan nombres diferentes.
+ubicación de datos indicada más abajo (`data/fotos` en desarrollo), como una
+copia JPEG reducida (lado mayor máx. 1600 px, suficiente para imprimir en A4).
+En SQLite se conservan el nombre original del archivo, la ruta interna y el
+hash SHA-256, el tamaño y el CRC del archivo fuente: las imágenes repetidas se
+detectan por hash aunque tengan nombres diferentes, y las ya conocidas se
+reconocen por tamaño y CRC sin volver a decodificarlas.
 
 ## Gestión de fichas
 
@@ -262,8 +264,9 @@ imprimirlo o copiarlo cuando se quiera.
 - Se rechazan nombres con rutas peligrosas (ZIP Slip).
 - Se validan las imágenes con Pillow antes de guardarlas.
 - Solo se admiten JPG, JPEG, PNG y WEBP.
-- Límites: 1 GB por ZIP, 2,5 GB descomprimidos, 20 MB por imagen y 10000
-  entradas.
+- Límites: 1 GB por ZIP, 2,5 GB en imágenes descomprimidas, 20 MB por imagen,
+  10000 imágenes y 100000 entradas en total. Los vídeos, audios y demás
+  archivos de la exportación no cuentan para los límites de imágenes.
 - Una importación inválida no modifica la base de datos.
 
 ## Pruebas

@@ -258,13 +258,15 @@ class GestionFichasTests(unittest.TestCase):
         self.assertIsNotNone(database.obtener_ficha(ficha_id))
         self.assertEqual(len(database.listar_fotos_ficha(ficha_id)), 1)
 
-    def test_hash_guardado_coincide_con_el_archivo(self):
-        ficha_id = ficha_service.crear_ficha(
-            self._ficha(),
-            [self._imagen("hash.jpg", "black")],
-        )
+    def test_hash_guardado_es_el_del_archivo_origen(self):
+        # Se guarda una copia JPEG reducida, pero el hash conservado es el
+        # del archivo subido: así se sigue deduplicando por contenido.
+        archivo = self._imagen("hash.jpg", "black")
+        origen = archivo.stream.getvalue()
+        ficha_id = ficha_service.crear_ficha(self._ficha(), [archivo])
         foto = database.listar_fotos_ficha(ficha_id)[0]
         ruta = database.DATA_DIR / foto["ruta"]
+        self.assertEqual(ruta.suffix, ".jpg")
         conexion = database.get_connection()
         try:
             hash_db = conexion.execute(
@@ -272,7 +274,7 @@ class GestionFichasTests(unittest.TestCase):
             ).fetchone()[0]
         finally:
             conexion.close()
-        self.assertEqual(hashlib.sha256(ruta.read_bytes()).hexdigest(), hash_db)
+        self.assertEqual(hashlib.sha256(origen).hexdigest(), hash_db)
 
 
 if __name__ == "__main__":
