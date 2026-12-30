@@ -514,7 +514,7 @@ def descargar_documento(nombre: str):
 def archivo_demasiado_grande(_error):
     """Muestra un mensaje claro si Flask rechaza la subida por tamaño."""
     return _pagina(
-        error="La subida supera el tamaño máximo permitido (200 MB).",
+        error="La subida supera el tamaño máximo permitido (1 GB).",
         codigo=413,
     )
 
