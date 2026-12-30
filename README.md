@@ -262,7 +262,7 @@ imprimirlo o copiarlo cuando se quiera.
 - Se rechazan nombres con rutas peligrosas (ZIP Slip).
 - Se validan las imágenes con Pillow antes de guardarlas.
 - Solo se admiten JPG, JPEG, PNG y WEBP.
-- Límites: 1 GB por ZIP, 500 MB descomprimidos, 20 MB por imagen y 10000
+- Límites: 1 GB por ZIP, 2,5 GB descomprimidos, 20 MB por imagen y 10000
   entradas.
 - Una importación inválida no modifica la base de datos.
 
